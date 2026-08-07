@@ -1,45 +1,112 @@
 # Auction & Matching Engine
 
-A scalable, real-time auction platform implementing multiple auction mechanisms
-(English, Dutch, Sealed First-Price, Vickrey) plus a stable-matching engine
-(Gale-Shapley) — built to demonstrate applied mechanism design and game theory,
-not just CRUD-over-a-database.
+A real-time auction platform that implements **four different auction
+mechanisms** and a **stable-matching engine**, built to actually demonstrate
+game theory / mechanism design rather than just being another "bid on stuff"
+CRUD app.
 
-## Why this exists
+## What this actually is, in plain terms
 
-Most auction demos implement one bidding mode with no real economic reasoning
-behind it. This project implements four mechanisms behind a common interface,
-proves properties about them with tests (e.g. that truthful bidding is a
-dominant strategy under Vickrey, that Gale-Shapley output has no blocking
-pairs), and is built to actually scale horizontally (stateless API + WebSocket
-fan-out via Redis pub/sub, queued bid processing, Postgres for transactional
-integrity on money).
+Most auction site tutorials implement exactly one bidding mode (usually
+"highest bid wins, everyone sees everyone's bids") and call it a day. That's
+only one of several ways an auction can be designed, and the choice of design
+changes how people should rationally bid.
+
+This project implements four of the classic mechanisms from auction theory,
+plus a separate matching engine based on the Gale-Shapley algorithm (the
+same idea behind the algorithm that matches medical residents to hospitals,
+or students to schools). Below is what each one does and why it's there.
+
+### The four auction mechanisms
+
+| Mechanism | How it works | Who pays what |
+|---|---|---|
+| **English (ascending)** | The classic "going once, going twice" auction. Bidders openly outbid each other in real time; each new bid must beat the current highest by some minimum increment. | Winner pays their own final bid. |
+| **Dutch (descending)** | The price starts high and ticks down over time. The first person to say "I'll take it" wins instantly at whatever price the clock is at. | Winner pays the clock price at the moment they accepted. |
+| **Sealed first-price** | Everyone submits one hidden bid, no one sees anyone else's. Highest bid wins. | Winner pays their own bid. Because you pay what you bid, rational bidders "shade" their bid below what the item is actually worth to them, to leave some profit margin — nobody bids their true value. |
+| **Vickrey (second-price sealed-bid)** | Same as sealed first-price (hidden, one bid each) — but the winner pays the *second*-highest bid, not their own. | Winner pays the runner-up's bid. |
+
+The Vickrey mechanism is the interesting one: because you don't pay what you
+bid, bidding your **true valuation** — not more, not less — is a *weakly
+dominant strategy*. There's never a bidding strategy that does strictly
+better than bidding what the item is actually worth to you, no matter what
+anyone else does. That's not just asserted in this repo — it's tested. See
+[`backend/test/auctions/vickrey.mechanism.spec.ts`](backend/test/auctions/vickrey.mechanism.spec.ts):
+it simulates 500 randomized opponent-bidding scenarios and checks that
+bidding truthfully never loses to shading the bid up or down in any of them.
+
+### The matching engine (Gale-Shapley / stable matching)
+
+Separately from auctions, this project implements the **Gale-Shapley
+deferred-acceptance algorithm** — a way to pair up two groups (e.g. buyers
+and sellers, riders and drivers, students and schools) so that the result is
+*stable*: there's no pair, one from each side, who would both rather be
+matched to each other than to who they were actually matched with. If such a
+pair existed, they'd have an incentive to break the system and pair up
+outside it — a stable matching guarantees that can't happen.
+
+The algorithm works like this: everyone on the "proposing" side proposes to
+their top choice. Anyone who gets a better offer later can drop a current
+match for it, and the person dropped goes back and proposes to their next
+choice. This repeats until everyone is settled. It's proven to always
+terminate in a stable matching, and it's optimal for whichever side does the
+proposing.
+
+This is verified in [`backend/test/matching/gale-shapley.spec.ts`](backend/test/matching/gale-shapley.spec.ts)
+with a stability checker that scans the output for "blocking pairs" —
+if it ever finds one, the matching isn't actually stable and the test fails.
+
+## Project status
+
+- [x] **M1** — Auction mechanism domain logic (all four types) + Gale-Shapley
+      matching, framework-agnostic, 25 unit tests
+- [ ] **M2** — Persistence (PostgreSQL/Prisma), REST API, JWT auth,
+      wallet/escrow so bids are actually backed by funds
+- [ ] **M3** — Real-time bidding over WebSocket, Redis pub/sub so it works
+      across multiple server instances, anti-sniping auto-extend
+- [ ] **M4** — Bid processing queue (BullMQ), auction scheduling,
+      notifications (outbid / won / lost)
+- [ ] **M5** — Fraud/shill-bid detection heuristics, analytics dashboard
+- [ ] **M6** — Load testing (k6), CI, deployment
 
 ## Architecture
 
 ```
 auction-game/
-├── backend/           NestJS + TypeScript API, WebSocket gateway, domain logic
+├── backend/                 NestJS + TypeScript API
 │   └── src/
-│       ├── auctions/domain/   Pure, framework-agnostic auction mechanisms
-│       └── matching/domain/   Gale-Shapley stable matching
-├── frontend/          React + TypeScript client (live bidding UI, dashboards)
-└── docker-compose.yml Postgres + Redis for local dev
+│       ├── auctions/domain/     Pure auction mechanism logic (no framework
+│       │                        dependencies — just business rules)
+│       └── matching/domain/     Gale-Shapley stable matching
+├── frontend/                 React + TypeScript client (not built yet)
+└── docker-compose.yml         Postgres + Redis for local dev
 ```
 
-## Roadmap
-
-- [x] **M1** — Project skeleton + auction mechanism domain logic (English, Dutch,
-      Sealed First-Price, Vickrey) + Gale-Shapley matching, fully unit tested
-- [ ] **M2** — Persistence (Postgres/Prisma), REST API, auth (JWT), wallet/escrow
-- [ ] **M3** — Real-time bidding over WebSocket, Redis pub/sub for multi-instance
-      fan-out, anti-sniping auto-extend
-- [ ] **M4** — Bid processing queue (BullMQ), auction scheduling, notifications
-- [ ] **M5** — Fraud/shill-bid detection heuristics, analytics dashboard
-- [ ] **M6** — Load testing (k6), Docker Compose, CI, deployment
+The domain logic under `*/domain/` is deliberately kept independent of
+NestJS, the database, or the transport layer. An `AuctionMechanism` doesn't
+know or care whether a bid arrived over a WebSocket or a REST call — it just
+takes a list of bids and a context, and returns who won and what they pay.
+That's what makes it possible to unit test the actual game theory without
+spinning up a server or a database.
 
 ## Tech stack
 
-Backend: NestJS, TypeScript, PostgreSQL (Prisma), Redis, BullMQ, Socket.io
-Frontend: React, TypeScript, Vite
-Infra: Docker Compose, GitHub Actions
+- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma), Redis, BullMQ, Socket.io
+- **Frontend:** React, TypeScript, Vite
+- **Infra:** Docker Compose, GitHub Actions
+
+## Running it locally
+
+```bash
+cd backend
+npm install
+npm run build   # compiles to dist/
+npm run start   # starts the API (http://localhost:3000/health to check)
+```
+
+## Running the tests
+
+```bash
+cd backend
+npx jest
+```
