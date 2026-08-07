@@ -60,8 +60,9 @@ if it ever finds one, the matching isn't actually stable and the test fails.
 
 - [x] **M1** — Auction mechanism domain logic (all four types) + Gale-Shapley
       matching, framework-agnostic, 25 unit tests
-- [ ] **M2** — Persistence (PostgreSQL/Prisma), REST API, JWT auth,
-      wallet/escrow so bids are actually backed by funds
+- [x] **M2** — Persistence (PostgreSQL/Prisma), REST API, JWT auth,
+      wallet/escrow so bids are actually backed by funds — see
+      [API endpoints](#api-endpoints-m2) below
 - [ ] **M3** — Real-time bidding over WebSocket, Redis pub/sub so it works
       across multiple server instances, anti-sniping auto-extend
 - [ ] **M4** — Bid processing queue (BullMQ), auction scheduling,
@@ -73,13 +74,18 @@ if it ever finds one, the matching isn't actually stable and the test fails.
 
 ```
 auction-game/
-├── backend/                 NestJS + TypeScript API
+├── backend/                     NestJS + TypeScript API
+│   ├── prisma/schema.prisma         User, Wallet, Auction, Bid models
 │   └── src/
-│       ├── auctions/domain/     Pure auction mechanism logic (no framework
-│       │                        dependencies — just business rules)
-│       └── matching/domain/     Gale-Shapley stable matching
-├── frontend/                 React + TypeScript client (not built yet)
-└── docker-compose.yml         Postgres + Redis for local dev
+│       ├── auctions/domain/         Pure auction mechanism logic (no
+│       │                            framework dependencies — just rules)
+│       ├── matching/domain/         Gale-Shapley stable matching
+│       ├── auctions/                REST API wiring the domain logic to
+│       │                            Postgres + wallet escrow
+│       ├── auth/                    JWT register/login
+│       └── wallet/                  Escrow: hold / release / capture funds
+├── frontend/                    React + TypeScript client (not built yet)
+└── docker-compose.yml            Postgres + Redis for local dev
 ```
 
 The domain logic under `*/domain/` is deliberately kept independent of
@@ -89,24 +95,51 @@ takes a list of bids and a context, and returns who won and what they pay.
 That's what makes it possible to unit test the actual game theory without
 spinning up a server or a database.
 
+## API endpoints (M2)
+
+All money amounts are integers in **cents** (avoids floating-point error on
+anything involving currency).
+
+| Endpoint | Auth | What it does |
+|---|---|---|
+| `POST /auth/register` | — | Create an account. New users start with a $1000 (100,000¢) wallet balance so they can bid right away. |
+| `POST /auth/login` | — | Get a JWT. |
+| `GET /wallet/me` | JWT | Current balance + amount held in escrow across active bids. |
+| `POST /auctions` | JWT | Create an auction (`mechanism`: `ENGLISH` \| `DUTCH` \| `SEALED_FIRST_PRICE` \| `VICKREY`). |
+| `GET /auctions` | — | List auctions. |
+| `GET /auctions/:id` | — | Auction detail + bid history. |
+| `POST /auctions/:id/bids` | JWT | Place a bid. Validated by the matching `AuctionMechanism`, then funds are held in escrow — a bid that would overdraw your wallet is rejected before it ever touches the auction. |
+| `POST /auctions/:id/close` | JWT (seller only) | Resolves the mechanism, settles every bidder's escrow (winner captured at the clearing price, everyone else refunded), and pays the seller. |
+
+Escrow example: under an English auction, being outbid immediately releases
+your held funds back to your available balance. Under Vickrey, the winner's
+*full bid* is held, but only the *second-highest bid* is actually captured
+when the auction closes — the difference is refunded. This is exercised
+end-to-end in [`backend/test/e2e/app.e2e-spec.ts`](backend/test/e2e/app.e2e-spec.ts)
+against a real Postgres database, not mocks.
+
 ## Tech stack
 
-- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma), Redis, BullMQ, Socket.io
+- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma 7 + `pg` driver adapter), JWT auth (Passport), Redis, BullMQ, Socket.io
 - **Frontend:** React, TypeScript, Vite
 - **Infra:** Docker Compose, GitHub Actions
 
 ## Running it locally
 
 ```bash
+docker compose up -d          # Postgres + Redis
 cd backend
 npm install
-npm run build   # compiles to dist/
-npm run start   # starts the API (http://localhost:3000/health to check)
+cp .env.example .env          # defaults already match docker-compose
+npx prisma migrate dev        # create the database schema
+npm run start:dev             # http://localhost:3000/health to check
 ```
 
 ## Running the tests
 
 ```bash
 cd backend
-npx jest
+npx jest                # unit tests — pure domain logic, no infra needed
+npm run test:e2e         # full HTTP + database integration tests
+                          # (requires `docker compose up -d` first)
 ```
