@@ -1,21 +1,45 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PrismaService } from '../prisma/prisma.service';
 import { WalletService } from '../wallet/wallet.service';
 import { AuctionMechanismType, AuctionStatus, BidStatus } from '../generated/prisma/enums';
+import { Auction, Bid } from '../generated/prisma/client';
 import { AuctionMechanismFactory } from './domain/mechanisms/auction-mechanism.factory';
 import { AuctionContext, Bid as DomainBid } from './domain/types';
 import { toDomainBid, toDomainMechanismType } from './mechanism-mapping';
 import { CreateAuctionDto } from './dto/create-auction.dto';
 import { PlaceBidDto } from './dto/place-bid.dto';
+import { ANTI_SNIPE_EXTENSION_MS, ANTI_SNIPE_WINDOW_MS } from './anti-snipe.constants';
+
+export interface BidPlacedEvent {
+  auctionId: string;
+  bid: Bid;
+  auction: Auction;
+}
+
+export interface AuctionExtendedEvent {
+  auctionId: string;
+  closesAt: Date;
+}
+
+export interface AuctionClosedEvent {
+  auction: Auction;
+}
 
 @Injectable()
 export class AuctionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly walletService: WalletService,
+    private readonly events: EventEmitter2,
   ) {}
 
   create(sellerId: string, dto: CreateAuctionDto) {
+    const closesAt = new Date(dto.closesAt);
+    if (closesAt.getTime() <= Date.now()) {
+      throw new BadRequestException('closesAt must be in the future');
+    }
+
     return this.prisma.auction.create({
       data: {
         title: dto.title,
@@ -24,6 +48,7 @@ export class AuctionsService {
         reservePrice: dto.reservePrice,
         minIncrement: dto.minIncrement,
         startPrice: dto.startPrice,
+        closesAt,
         sellerId,
       },
     });
@@ -51,6 +76,9 @@ export class AuctionsService {
     if (auction.status !== AuctionStatus.OPEN) {
       throw new BadRequestException('Auction is not open for bidding');
     }
+    if (auction.closesAt.getTime() <= Date.now()) {
+      throw new BadRequestException('Bidding has ended on this auction');
+    }
     if (auction.sellerId === bidderId) {
       throw new BadRequestException('Sellers cannot bid on their own auction');
     }
@@ -63,8 +91,8 @@ export class AuctionsService {
       reservePrice: auction.reservePrice,
       minIncrement: auction.minIncrement ?? undefined,
       startPrice: auction.startPrice ?? undefined,
-      // Dutch auctions don't yet have a live descending clock (that lands in
-      // M3 with WebSocket + a scheduler) — for now the "clock price" is
+      // Dutch auctions don't yet have a live descending clock (that needs a
+      // ticking price feed pushed to clients) — for now the "clock price" is
       // simply the starting price, so a Dutch auction can be accepted at
       // exactly its asking price.
       currentClockPrice: auction.startPrice ?? undefined,
@@ -91,6 +119,32 @@ export class AuctionsService {
       data: { auctionId, bidderId, amount: dto.amount, heldAmount: dto.amount },
     });
 
+    let updatedAuction: Auction = auction;
+
+    // Anti-sniping: a bid landing inside the closing window pushes the
+    // deadline back, so nobody can win purely by bidding in the last instant.
+    // Doesn't apply to Dutch — the first accepted bid ends it immediately anyway.
+    if (auction.mechanism !== AuctionMechanismType.DUTCH) {
+      const remainingMs = auction.closesAt.getTime() - Date.now();
+      if (remainingMs <= ANTI_SNIPE_WINDOW_MS) {
+        const newClosesAt = new Date(Date.now() + ANTI_SNIPE_EXTENSION_MS);
+        updatedAuction = await this.prisma.auction.update({
+          where: { id: auctionId },
+          data: { closesAt: newClosesAt },
+        });
+        this.events.emit('auction.extended', {
+          auctionId,
+          closesAt: newClosesAt,
+        } satisfies AuctionExtendedEvent);
+      }
+    }
+
+    this.events.emit('auction.bid.placed', {
+      auctionId,
+      bid,
+      auction: updatedAuction,
+    } satisfies BidPlacedEvent);
+
     // Dutch auctions: the first accepted bid closes the auction immediately.
     if (auction.mechanism === AuctionMechanismType.DUTCH) {
       await this.settleAuction(auctionId);
@@ -112,8 +166,22 @@ export class AuctionsService {
     return this.settleAuction(auctionId);
   }
 
+  /** Finds every OPEN auction whose deadline has passed and settles it. Polled by AuctionsSchedulerService. */
+  async closeExpiredAuctions(): Promise<Auction[]> {
+    const expired = await this.prisma.auction.findMany({
+      where: { status: AuctionStatus.OPEN, closesAt: { lte: new Date() } },
+      select: { id: true },
+    });
+
+    const closed: Auction[] = [];
+    for (const { id } of expired) {
+      closed.push(await this.settleAuction(id));
+    }
+    return closed;
+  }
+
   /** Resolves the mechanism, settles every bidder's escrow, and pays the seller. */
-  private async settleAuction(auctionId: string) {
+  private async settleAuction(auctionId: string): Promise<Auction> {
     const auction = await this.prisma.auction.findUnique({
       where: { id: auctionId },
       include: { bids: true },
@@ -143,7 +211,7 @@ export class AuctionsService {
       await this.walletService.creditFunds(auction.sellerId, result.clearingPrice);
     }
 
-    return this.prisma.auction.update({
+    const closedAuction = await this.prisma.auction.update({
       where: { id: auctionId },
       data: {
         status: AuctionStatus.CLOSED,
@@ -152,5 +220,9 @@ export class AuctionsService {
         closedAt: new Date(),
       },
     });
+
+    this.events.emit('auction.closed', { auction: closedAuction } satisfies AuctionClosedEvent);
+
+    return closedAuction;
   }
 }

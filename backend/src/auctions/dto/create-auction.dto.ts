@@ -1,4 +1,4 @@
-import { IsEnum, IsInt, IsOptional, IsPositive, IsString, MinLength } from 'class-validator';
+import { IsEnum, IsISO8601, IsInt, IsOptional, IsPositive, IsString, MinLength } from 'class-validator';
 import { AuctionMechanismType } from '../../generated/prisma/enums';
 
 export class CreateAuctionDto {
@@ -29,4 +29,8 @@ export class CreateAuctionDto {
   @IsInt()
   @IsPositive()
   startPrice?: number;
+
+  /** ISO 8601 timestamp. Must be in the future. */
+  @IsISO8601()
+  closesAt!: string;
 }

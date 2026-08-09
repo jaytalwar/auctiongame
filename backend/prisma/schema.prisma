@@ -63,12 +63,14 @@ model Auction {
   clearingPrice Int?
 
   createdAt     DateTime             @default(now())
-  closesAt      DateTime?
+  /// When bidding ends. Bids landing inside the anti-snipe window push this back.
+  closesAt      DateTime
   closedAt      DateTime?
 
   bids          Bid[]
 
   @@index([status])
+  @@index([status, closesAt])
 }
 
 enum BidStatus {

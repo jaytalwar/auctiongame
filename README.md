@@ -63,8 +63,9 @@ if it ever finds one, the matching isn't actually stable and the test fails.
 - [x] **M2** — Persistence (PostgreSQL/Prisma), REST API, JWT auth,
       wallet/escrow so bids are actually backed by funds — see
       [API endpoints](#api-endpoints-m2) below
-- [ ] **M3** — Real-time bidding over WebSocket, Redis pub/sub so it works
-      across multiple server instances, anti-sniping auto-extend
+- [x] **M3** — Real-time bidding over WebSocket, Redis pub/sub so it works
+      across multiple server instances, anti-sniping auto-extend — see
+      [Real-time layer](#real-time-layer-m3) below
 - [ ] **M4** — Bid processing queue (BullMQ), auction scheduling,
       notifications (outbid / won / lost)
 - [ ] **M5** — Fraud/shill-bid detection heuristics, analytics dashboard
@@ -80,10 +81,13 @@ auction-game/
 │       ├── auctions/domain/         Pure auction mechanism logic (no
 │       │                            framework dependencies — just rules)
 │       ├── matching/domain/         Gale-Shapley stable matching
-│       ├── auctions/                REST API wiring the domain logic to
-│       │                            Postgres + wallet escrow
+│       ├── auctions/                REST API + WebSocket gateway wiring the
+│       │                            domain logic to Postgres + wallet escrow
 │       ├── auth/                    JWT register/login
-│       └── wallet/                  Escrow: hold / release / capture funds
+│       ├── wallet/                  Escrow: hold / release / capture funds
+│       └── redis-io.adapter.ts      Redis pub/sub backing for Socket.io,
+│                                    so bid broadcasts reach every server
+│                                    instance, not just the one that got the bid
 ├── frontend/                    React + TypeScript client (not built yet)
 └── docker-compose.yml            Postgres + Redis for local dev
 ```
@@ -118,9 +122,29 @@ when the auction closes — the difference is refunded. This is exercised
 end-to-end in [`backend/test/e2e/app.e2e-spec.ts`](backend/test/e2e/app.e2e-spec.ts)
 against a real Postgres database, not mocks.
 
+## Real-time layer (M3)
+
+Auctions can be bid on live over WebSocket, at `ws://.../auctions` (Socket.io):
+
+| Client → Server event | Payload | What happens |
+|---|---|---|
+| `auction:join` | `{ auctionId }` | Joins that auction's broadcast room. Anonymous connections are allowed — you don't need a token to *watch*. |
+| `auction:leave` | `{ auctionId }` | Leaves the room. |
+| `auction:bid` | `{ auctionId, amount }` | Places a bid — goes through the exact same `AuctionMechanism` validation and wallet escrow as `POST /auctions/:id/bids`. Requires a JWT passed as `{ auth: { token } }` on connection. The ack callback returns `{ accepted, bid }` or `{ accepted: false, reason }`. |
+
+| Server → Client (broadcast to the room) | Payload | When |
+|---|---|---|
+| `auction:bid-placed` | `{ auctionId, bid, auction }` | Any time a bid is accepted, from *either* transport — a bid placed over REST also broadcasts here. |
+| `auction:extended` | `{ auctionId, closesAt }` | Anti-sniping: a bid landed inside the closing window, so the deadline got pushed back. |
+| `auction:closed` | `{ auction }` | The auction resolved — manually by the seller, or automatically once its deadline passes. |
+
+**Anti-sniping**: every auction has a required `closesAt`. A bid landing within the last 30 seconds before that deadline pushes it back by 60 seconds — the classic fix for someone winning purely by bidding in the last instant of an ascending auction. A background poll (`AuctionsSchedulerService`, every 10s) auto-closes and settles any auction whose deadline has passed, exactly like the seller manually hitting close.
+
+**Horizontal scaling**: Socket.io's room broadcasting defaults to in-memory, which only works within one process. `RedisIoAdapter` backs it with Redis pub/sub instead, so a bid accepted by server instance A correctly reaches a bidder connected to instance B — this is what makes "real-time" actually mean something under a load balancer rather than only in a single-process demo. Verified against a real Socket.io client (not a mock) in [`backend/test/e2e/websocket.e2e-spec.ts`](backend/test/e2e/websocket.e2e-spec.ts).
+
 ## Tech stack
 
-- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma 7 + `pg` driver adapter), JWT auth (Passport), Redis, BullMQ, Socket.io
+- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma 7 + `pg` driver adapter), JWT auth (Passport), Redis (pub/sub for Socket.io), Socket.io, BullMQ (planned, M4)
 - **Frontend:** React, TypeScript, Vite
 - **Infra:** Docker Compose, GitHub Actions
 
@@ -140,6 +164,6 @@ npm run start:dev             # http://localhost:3000/health to check
 ```bash
 cd backend
 npx jest                # unit tests — pure domain logic, no infra needed
-npm run test:e2e         # full HTTP + database integration tests
+npm run test:e2e         # full HTTP + WebSocket + database integration tests
                           # (requires `docker compose up -d` first)
 ```

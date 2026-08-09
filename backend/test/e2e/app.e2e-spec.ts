@@ -46,6 +46,11 @@ describe('Auction engine (e2e)', () => {
     return { token: res.body.accessToken as string, userId: res.body.user.id as string };
   }
 
+  /** Far enough out that the anti-sniping window never kicks in during these tests. */
+  function farFutureIso(): string {
+    return new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  }
+
   async function getBalance(token: string): Promise<number> {
     const res = await request(app.getHttpServer())
       .get('/wallet/me')
@@ -98,7 +103,13 @@ describe('Auction engine (e2e)', () => {
       const createRes = await request(app.getHttpServer())
         .post('/auctions')
         .set('Authorization', `Bearer ${seller.token}`)
-        .send({ title: 'Vintage Watch', mechanism: 'ENGLISH', reservePrice: 1000, minIncrement: 100 })
+        .send({
+          title: 'Vintage Watch',
+          mechanism: 'ENGLISH',
+          reservePrice: 1000,
+          minIncrement: 100,
+          closesAt: farFutureIso(),
+        })
         .expect(201);
       const auctionId = createRes.body.id;
 
@@ -144,7 +155,7 @@ describe('Auction engine (e2e)', () => {
       const createRes = await request(app.getHttpServer())
         .post('/auctions')
         .set('Authorization', `Bearer ${seller.token}`)
-        .send({ title: 'Rare Painting', mechanism: 'VICKREY', reservePrice: 500 })
+        .send({ title: 'Rare Painting', mechanism: 'VICKREY', reservePrice: 500, closesAt: farFutureIso() })
         .expect(201);
       const auctionId = createRes.body.id;
 
@@ -188,7 +199,12 @@ describe('Auction engine (e2e)', () => {
       const createRes = await request(app.getHttpServer())
         .post('/auctions')
         .set('Authorization', `Bearer ${seller.token}`)
-        .send({ title: 'Sports Car', mechanism: 'SEALED_FIRST_PRICE', reservePrice: 500 })
+        .send({
+          title: 'Sports Car',
+          mechanism: 'SEALED_FIRST_PRICE',
+          reservePrice: 500,
+          closesAt: farFutureIso(),
+        })
         .expect(201);
       const auctionId = createRes.body.id;
 
