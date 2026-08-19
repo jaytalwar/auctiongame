@@ -93,7 +93,14 @@ auction-game/
 │       └── redis-io.adapter.ts      Redis pub/sub backing for Socket.io,
 │                                    so bid broadcasts reach every server
 │                                    instance, not just the one that got the bid
-├── frontend/                    React + TypeScript client (not built yet)
+├── frontend/                    React + TypeScript + Tailwind client
+│   └── src/
+│       ├── context/AuthContext.tsx  Session, wallet, and the WebSocket
+│       │                            connection lifecycle
+│       ├── pages/                   Home, login/register, create-auction,
+│       │                            and the live auction detail page
+│       └── components/              Navbar, notifications dropdown,
+│                                    auction card, live countdown
 └── docker-compose.yml            Postgres + Redis for local dev
 ```
 
@@ -165,10 +172,19 @@ The obvious tradeoff: concurrency 1 means bids for *different* auctions can't pr
 | Auction closes with a winner | Every other bidder | `AUCTION_LOST` |
 | Auction closes with no winner (reserve not met) | Seller | `AUCTION_UNSOLD` |
 
+## Frontend
+
+A React client that talks to every part of the backend above: register/login, browse and create auctions across all four mechanisms, bid live over WebSocket with a real-time countdown (including watching anti-snipe push the deadline back), and get notifications pushed to a bell dropdown the instant they happen — all without a page reload.
+
+A few deliberate choices worth calling out:
+- **Bids go over the WebSocket, not REST**, using the `auction:bid` ack contract — the same real-time path exercised in the backend's e2e tests, not a separate "simple" code path for the demo.
+- **Sealed-bid mechanisms (`SEALED_FIRST_PRICE`, `VICKREY`) hide other bidders' amounts** in the live feed while the auction is still open — your own bid is always visible, everyone else's shows as `🔒 hidden` until the auction closes. This mirrors what "sealed" is supposed to mean, even though the current API technically returns full bid data (nothing sensitive — auction bids, not passwords — but worth knowing if you're inspecting network traffic).
+- **Dutch auctions currently show a single "Accept for $X" button** rather than a ticking price, matching what the backend actually supports today (see the M2 note on Dutch auctions above) — the UI doesn't pretend to have a live descending clock the API doesn't yet drive.
+
 ## Tech stack
 
 - **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma 7 + `pg` driver adapter), JWT auth (Passport), Redis (pub/sub for Socket.io + BullMQ), Socket.io, BullMQ
-- **Frontend:** React, TypeScript, Vite
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS 4, React Router, Socket.io-client
 - **Infra:** Docker Compose, GitHub Actions
 
 ## Running it locally
@@ -180,6 +196,14 @@ npm install
 cp .env.example .env          # defaults already match docker-compose
 npx prisma migrate dev        # create the database schema
 npm run start:dev             # http://localhost:3000/health to check
+```
+
+In a second terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev                   # http://localhost:5173
 ```
 
 ## Running the tests
