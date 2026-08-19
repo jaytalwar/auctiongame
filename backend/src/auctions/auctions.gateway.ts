@@ -12,6 +12,7 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import { JwtPayload } from '../auth/types/jwt-payload.interface';
+import { Notification } from '../generated/prisma/client';
 import { AuctionClosedEvent, AuctionExtendedEvent, AuctionsService, BidPlacedEvent } from './auctions.service';
 
 interface SocketData {
@@ -20,6 +21,10 @@ interface SocketData {
 
 function auctionRoom(auctionId: string): string {
   return `auction:${auctionId}`;
+}
+
+function userRoom(userId: string): string {
+  return `user:${userId}`;
 }
 
 /**
@@ -50,6 +55,8 @@ export class AuctionsGateway implements OnGatewayConnection, OnGatewayDisconnect
     try {
       const payload = await this.jwtService.verifyAsync<JwtPayload>(token);
       (client.data as SocketData).userId = payload.sub;
+      // Personal room for this user's own notifications (outbid/won/lost/sold).
+      client.join(userRoom(payload.sub));
     } catch {
       client.emit('auction:error', { message: 'Invalid or expired token' });
       client.disconnect(true);
@@ -112,5 +119,10 @@ export class AuctionsGateway implements OnGatewayConnection, OnGatewayDisconnect
   @OnEvent('auction.closed')
   broadcastClosed(payload: AuctionClosedEvent) {
     this.server.to(auctionRoom(payload.auction.id)).emit('auction:closed', payload);
+  }
+
+  @OnEvent('notification.created')
+  pushNotification(notification: Notification) {
+    this.server.to(userRoom(notification.userId)).emit('notification:new', notification);
   }
 }
