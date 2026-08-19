@@ -38,6 +38,7 @@ describe('Auction WebSocket gateway (e2e)', () => {
   });
 
   beforeEach(async () => {
+    await prisma.notification.deleteMany();
     await prisma.bid.deleteMany();
     await prisma.auction.deleteMany();
     await prisma.wallet.deleteMany();

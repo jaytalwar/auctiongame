@@ -17,6 +17,7 @@ model User {
   wallet          Wallet?
   auctionsCreated Auction[] @relation("SellerAuctions")
   bids            Bid[]
+  notifications   Notification[]
 }
 
 model Wallet {
@@ -96,4 +97,25 @@ model Bid {
 
   @@index([auctionId])
   @@index([bidderId])
+}
+
+enum NotificationType {
+  OUTBID
+  AUCTION_WON
+  AUCTION_LOST
+  AUCTION_SOLD
+  AUCTION_UNSOLD
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id])
+  type      NotificationType
+  message   String
+  auctionId String?
+  read      Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  @@index([userId, read])
 }

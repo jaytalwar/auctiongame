@@ -66,8 +66,9 @@ if it ever finds one, the matching isn't actually stable and the test fails.
 - [x] **M3** — Real-time bidding over WebSocket, Redis pub/sub so it works
       across multiple server instances, anti-sniping auto-extend — see
       [Real-time layer](#real-time-layer-m3) below
-- [ ] **M4** — Bid processing queue (BullMQ), auction scheduling,
-      notifications (outbid / won / lost)
+- [x] **M4** — Bid processing queue (BullMQ), precise auction scheduling,
+      notifications (outbid / won / lost / sold) — see
+      [Bid queue, scheduling & notifications](#bid-queue-scheduling--notifications-m4) below
 - [ ] **M5** — Fraud/shill-bid detection heuristics, analytics dashboard
 - [ ] **M6** — Load testing (k6), CI, deployment
 
@@ -83,8 +84,12 @@ auction-game/
 │       ├── matching/domain/         Gale-Shapley stable matching
 │       ├── auctions/                REST API + WebSocket gateway wiring the
 │       │                            domain logic to Postgres + wallet escrow
+│       │   └── queue/                   BullMQ: serialized bid processing +
+│       │                                precise per-auction close scheduling
 │       ├── auth/                    JWT register/login
 │       ├── wallet/                  Escrow: hold / release / capture funds
+│       ├── notifications/           Outbid/won/lost/sold, from the same
+│       │                            domain events the WS gateway broadcasts
 │       └── redis-io.adapter.ts      Redis pub/sub backing for Socket.io,
 │                                    so bid broadcasts reach every server
 │                                    instance, not just the one that got the bid
@@ -138,13 +143,31 @@ Auctions can be bid on live over WebSocket, at `ws://.../auctions` (Socket.io):
 | `auction:extended` | `{ auctionId, closesAt }` | Anti-sniping: a bid landed inside the closing window, so the deadline got pushed back. |
 | `auction:closed` | `{ auction }` | The auction resolved — manually by the seller, or automatically once its deadline passes. |
 
-**Anti-sniping**: every auction has a required `closesAt`. A bid landing within the last 30 seconds before that deadline pushes it back by 60 seconds — the classic fix for someone winning purely by bidding in the last instant of an ascending auction. A background poll (`AuctionsSchedulerService`, every 10s) auto-closes and settles any auction whose deadline has passed, exactly like the seller manually hitting close.
+**Anti-sniping**: every auction has a required `closesAt`. A bid landing within the last 30 seconds before that deadline pushes it back by 60 seconds — the classic fix for someone winning purely by bidding in the last instant of an ascending auction. Closing itself is now handled by a precise BullMQ delayed job scheduled for exactly `closesAt` (see M4 below), not a poll.
 
 **Horizontal scaling**: Socket.io's room broadcasting defaults to in-memory, which only works within one process. `RedisIoAdapter` backs it with Redis pub/sub instead, so a bid accepted by server instance A correctly reaches a bidder connected to instance B — this is what makes "real-time" actually mean something under a load balancer rather than only in a single-process demo. Verified against a real Socket.io client (not a mock) in [`backend/test/e2e/websocket.e2e-spec.ts`](backend/test/e2e/websocket.e2e-spec.ts).
 
+## Bid queue, scheduling & notifications (M4)
+
+**The bid queue is the actual fix for a real race condition.** Two bids arriving at the same instant for the same auction can both read "no existing bids" before either one writes — without something serializing them, both could get accepted. Every bid, over REST or WebSocket, now goes through one BullMQ queue (`bid-processing`) with **worker concurrency 1**, so bids process strictly one at a time and the second one in any race correctly sees the first one's result. The HTTP/WS caller still gets an immediate response — `AuctionsService.placeBid` enqueues the job and awaits its result via `job.waitUntilFinished()` — so the API contract didn't change, only what happens underneath it. [`backend/test/e2e/queue.e2e-spec.ts`](backend/test/e2e/queue.e2e-spec.ts) fires two identical simultaneous bids at the same auction and asserts exactly one is accepted.
+
+The obvious tradeoff: concurrency 1 means bids for *different* auctions can't process in parallel either. That's a deliberate simplicity-first choice, not a ceiling — the fix at real scale is sharding by `auctionId` across multiple queues/workers so unrelated auctions stop contending, which is straightforward to add once a single worker is actually the bottleneck.
+
+**Auction closing moved from a poll to a precise schedule.** Every auction gets a BullMQ *delayed* job fired at exactly `closesAt` (`AuctionsService.scheduleClose` / `AuctionClosingProcessor`), rescheduled whenever anti-sniping pushes the deadline back. The M3 interval poll (`AuctionsSchedulerService`) stays in place as a safety net — it catches anything the delayed job missed (e.g. Redis losing delayed jobs on a restart) — but it's no longer the primary mechanism. Both call the same idempotent `closeIfStillOpen`, so it's safe for them to occasionally overlap.
+
+**Notifications** are generated from the same domain events the WebSocket gateway already broadcasts from (`auction.bid.outbid`, `auction.closed`) — no separate code path to keep in sync. They're persisted (`GET /notifications`, `POST /notifications/:id/read`) and pushed live: on connection, an authenticated WebSocket client joins a personal `user:{userId}` room and receives a `notification:new` event the moment one is created.
+
+| Trigger | Recipient | Type |
+|---|---|---|
+| Outbid (English) | The bidder who got outbid | `OUTBID` |
+| Auction closes with a winner | Winner | `AUCTION_WON` |
+| Auction closes with a winner | Seller | `AUCTION_SOLD` |
+| Auction closes with a winner | Every other bidder | `AUCTION_LOST` |
+| Auction closes with no winner (reserve not met) | Seller | `AUCTION_UNSOLD` |
+
 ## Tech stack
 
-- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma 7 + `pg` driver adapter), JWT auth (Passport), Redis (pub/sub for Socket.io), Socket.io, BullMQ (planned, M4)
+- **Backend:** NestJS, TypeScript, PostgreSQL (via Prisma 7 + `pg` driver adapter), JWT auth (Passport), Redis (pub/sub for Socket.io + BullMQ), Socket.io, BullMQ
 - **Frontend:** React, TypeScript, Vite
 - **Infra:** Docker Compose, GitHub Actions
 

@@ -4,11 +4,12 @@ import { AuctionsService } from './auctions.service';
 import { AUTO_CLOSE_POLL_INTERVAL_MS } from './anti-snipe.constants';
 
 /**
- * A single-process interval poll is enough for now: it finds auctions whose
- * deadline has passed and settles them. A distributed, exactly-once job
- * queue (BullMQ) is the right tool once this runs across multiple server
- * instances — that's planned for M4, since it's a bigger piece of
- * infrastructure than a real-time bidding milestone should carry.
+ * Safety net, not the primary close mechanism. Since M4, every auction gets
+ * a precise BullMQ delayed job scheduled for its exact `closesAt` (see
+ * `AuctionsService.scheduleClose` / `AuctionClosingProcessor`) — this poll
+ * just catches anything that job missed, e.g. Redis losing delayed jobs on
+ * a restart. `closeIfStillOpen` is a no-op if the auction was already
+ * settled, so it's safe for both to exist and occasionally overlap.
  */
 @Injectable()
 export class AuctionsSchedulerService {
