@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { AuctionCard } from '../components/AuctionCard';
 import type { Auction } from '../lib/types';
@@ -12,11 +12,13 @@ export function HomePage() {
   const [auctions, setAuctions] = useState<Auction[]>([]);
   const [filter, setFilter] = useState<Filter>('OPEN');
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     api
       .get<Auction[]>('/auctions')
       .then(setAuctions)
+      .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load auctions'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -57,6 +59,13 @@ export function HomePage() {
           </button>
         ))}
       </div>
+
+      {error && (
+        <div className="mt-6 rounded-2xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
+          <p className="font-medium">Couldn't load auctions</p>
+          <p className="mt-1 text-red-400/80">{error}</p>
+        </div>
+      )}
 
       <div className="mt-6">
         {loading ? (
